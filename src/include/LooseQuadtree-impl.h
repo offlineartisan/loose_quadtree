@@ -3,16 +3,17 @@
 
 #include "LooseQuadtree.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <deque>
-#include <forward_list>
+#include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <unordered_map>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace loose_quadtree {
@@ -45,26 +46,23 @@ public:
 private:
 	using Block = std::aligned_storage<kBlockSize, kBlockAlign>::type;
 
-	//template <std::size_t kSizeT>
-	//union Slot {
-	//	Slot* next_empty_slot;
-	//	std::array<char, kSizeT> data;
-	//};
-
-	using BlocksAndEmptySlots = std::map<Block*, std::size_t>;
-
 	struct BlocksHead {
-		BlocksAndEmptySlots address_to_empty_slot_number;
+		std::size_t object_size;
 		void* first_empty_slot;
-		std::size_t slots_in_a_block_;
+		std::vector<Block*> blocks;
 
-		BlocksHead(std::size_t object_size) {
-			first_empty_slot = nullptr;
-			slots_in_a_block_ = kBlockSize / object_size;
+		explicit BlocksHead(std::size_t size) :
+			object_size(size),
+			first_empty_slot(nullptr) {
 		}
 	};
 
-	std::map<std::size_t, BlocksHead> size_to_blocks_;
+	BlocksHead* FindHead(std::size_t object_size);
+	BlocksHead* FindOrCreateHead(std::size_t object_size);
+	void AllocateNewBlock(BlocksHead& head);
+	static std::size_t FindBlockIndex(const std::vector<Block*>& blocks, const void* p);
+
+	std::vector<BlocksHead> size_classes_;
 };
 
 
@@ -105,63 +103,100 @@ struct BlocksAllocatorAdaptor {
 };
 
 
-BlocksAllocator::BlocksAllocator() {}
+inline BlocksAllocator::BlocksAllocator() {}
 
 
-BlocksAllocator::~BlocksAllocator() {
-	for (auto& size_block_pair : size_to_blocks_) {
-		BlocksHead& blocks_head = size_block_pair.second;
-		for (auto& address_empty_pair : blocks_head.address_to_empty_slot_number) {
-			assert(address_empty_pair.second == blocks_head.slots_in_a_block_);
-			Block* block = address_empty_pair.first;
+inline std::size_t BlocksAllocator::FindBlockIndex(
+		const std::vector<Block*>& blocks, const void* p) {
+	std::less<const void*> ptr_less;
+	auto it = std::upper_bound(blocks.begin(), blocks.end(), p,
+		[ptr_less](const void* target, const Block* blk) {
+			return ptr_less(target, reinterpret_cast<const void*>(blk));
+		});
+	assert(it != blocks.begin());
+	--it;
+	assert(!ptr_less(p, reinterpret_cast<const void*>(*it)) &&
+		static_cast<std::size_t>(reinterpret_cast<const char*>(p) -
+			reinterpret_cast<const char*>(*it)) < kBlockSize);
+	return static_cast<std::size_t>(it - blocks.begin());
+}
+
+
+inline BlocksAllocator::BlocksHead* BlocksAllocator::FindHead(std::size_t object_size) {
+	for (std::size_t i = 0; i < size_classes_.size(); i++) {
+		if (size_classes_[i].object_size == object_size) {
+			return &size_classes_[i];
+		}
+	}
+	return nullptr;
+}
+
+
+inline BlocksAllocator::BlocksHead* BlocksAllocator::FindOrCreateHead(std::size_t object_size) {
+	BlocksHead* head = FindHead(object_size);
+	if (head != nullptr) {
+		return head;
+	}
+	size_classes_.emplace_back(object_size);
+	return &size_classes_.back();
+}
+
+
+inline void BlocksAllocator::AllocateNewBlock(BlocksHead& head) {
+	Block* new_block = new Block();
+	auto pos = std::lower_bound(
+		head.blocks.begin(), head.blocks.end(), new_block, std::less<Block*>());
+	head.blocks.insert(pos, new_block);
+	const std::size_t empties = kBlockSize / head.object_size;
+	head.first_empty_slot = reinterpret_cast<void*>(new_block);
+	char* current = reinterpret_cast<char*>(new_block);
+	for (std::size_t i = 1; i < empties; i++) {
+		char* next = current + head.object_size;
+		*reinterpret_cast<void**>(current) = reinterpret_cast<void*>(next);
+		current = next;
+	}
+	*reinterpret_cast<void**>(current) = nullptr;
+}
+
+
+inline BlocksAllocator::~BlocksAllocator() {
+	for (auto& head : size_classes_) {
+#ifndef NDEBUG
+		std::size_t free_count = 0;
+		void* cur = head.first_empty_slot;
+		while (cur != nullptr) {
+			std::size_t idx = FindBlockIndex(head.blocks, cur);
+			assert(static_cast<std::size_t>(reinterpret_cast<const char*>(cur) -
+				reinterpret_cast<const char*>(head.blocks[idx])) % head.object_size == 0);
+			free_count++;
+			cur = *reinterpret_cast<void**>(cur);
+		}
+		assert(free_count == head.blocks.size() * (kBlockSize / head.object_size));
+#endif
+		for (Block* block : head.blocks) {
 			delete block;
 		}
 	}
 }
 
 
-void* BlocksAllocator::Allocate(std::size_t object_size) {
+inline void* BlocksAllocator::Allocate(std::size_t object_size) {
 #ifdef LQT_USE_OWN_ALLOCATOR
-	if (object_size < sizeof(void*)) object_size = sizeof(void*);
 	assert(object_size <= kMaxAllowedAlloc);
-	auto size_blocks_it = size_to_blocks_.find(object_size);
-	if (size_blocks_it == size_to_blocks_.end()) {
-		size_blocks_it = size_to_blocks_.emplace(object_size, object_size).first;
+	if (object_size < sizeof(void*)) {
+		object_size = sizeof(void*);
 	}
-	BlocksHead& blocks_head = size_blocks_it->second;
-	assert(blocks_head.slots_in_a_block_ == kBlockSize / object_size);
-	if (blocks_head.first_empty_slot == nullptr) {
-		Block* new_block = new Block();
-		std::size_t empties = blocks_head.slots_in_a_block_;
-		blocks_head.address_to_empty_slot_number.emplace(new_block, empties);
-		blocks_head.first_empty_slot = reinterpret_cast<void*>(new_block);
-		void* current_slot = reinterpret_cast<void*>(new_block);
-		empties--;
-		while (empties > 0) {
-			void* next_slot =
-				reinterpret_cast<void*>(reinterpret_cast<char*>(current_slot)
-						+ object_size);
-			*reinterpret_cast<void**>(current_slot) = next_slot;
-			current_slot = next_slot;
-			empties--;
-		}
-		*reinterpret_cast<void**>(current_slot) = nullptr;
+	else {
+		const std::size_t align = alignof(void*);
+		object_size = (object_size + align - 1) & ~(align - 1);
 	}
-	assert(blocks_head.first_empty_slot != nullptr);
-	void* slot = blocks_head.first_empty_slot;
-	blocks_head.first_empty_slot = *reinterpret_cast<void**>(slot);
-	auto address_empties_it =
-		blocks_head.address_to_empty_slot_number.upper_bound(reinterpret_cast<Block*>(slot));
-	assert(address_empties_it != blocks_head.address_to_empty_slot_number.begin());
-	address_empties_it--;
-	assert(address_empties_it->first <= reinterpret_cast<Block*>(slot) &&
-		(std::size_t)(reinterpret_cast<char*>(slot) -
-			reinterpret_cast<char*>(address_empties_it->first)) < kBlockSize);
-	assert((std::size_t)(reinterpret_cast<char*>(slot) -
-		reinterpret_cast<char*>(address_empties_it->first)) % object_size == 0);
-	assert(address_empties_it->second > 0 &&
-			address_empties_it->second <= blocks_head.slots_in_a_block_);
-	address_empties_it->second--;
+	BlocksHead* head = FindOrCreateHead(object_size);
+	if (head->first_empty_slot == nullptr) {
+		AllocateNewBlock(*head);
+	}
+	assert(head->first_empty_slot != nullptr);
+	void* slot = head->first_empty_slot;
+	head->first_empty_slot = *reinterpret_cast<void**>(slot);
 	return slot;
 #else
 	return reinterpret_cast<void*>(new char[object_size]);
@@ -169,30 +204,27 @@ void* BlocksAllocator::Allocate(std::size_t object_size) {
 }
 
 
-void BlocksAllocator::Deallocate(void* p, std::size_t object_size) {
+inline void BlocksAllocator::Deallocate(void* p, std::size_t object_size) {
 #ifdef LQT_USE_OWN_ALLOCATOR
-	if (object_size < sizeof(void*)) object_size = sizeof(void*);
 	assert(object_size <= kMaxAllowedAlloc);
-	auto size_blocks_it = size_to_blocks_.find(object_size);
-	assert(size_blocks_it != size_to_blocks_.end());
-	BlocksHead& blocks_head = size_blocks_it->second;
-	assert(blocks_head.slots_in_a_block_ == kBlockSize / object_size);
-	auto address_empties_it =
-		blocks_head.address_to_empty_slot_number.upper_bound(reinterpret_cast<Block*>(p));
-	assert(address_empties_it != blocks_head.address_to_empty_slot_number.begin());
-	address_empties_it--;
-	assert(address_empties_it->first <= reinterpret_cast<Block*>(p) &&
-		(std::size_t)(reinterpret_cast<char*>(p) -
-			reinterpret_cast<char*>(address_empties_it->first)) < kBlockSize);
-	assert((std::size_t)(reinterpret_cast<char*>(p) -
-		reinterpret_cast<char*>(address_empties_it->first)) % object_size == 0);
-	assert(address_empties_it->second < blocks_head.slots_in_a_block_);
-	void* slot = p;
-	*reinterpret_cast<void**>(slot) = blocks_head.first_empty_slot;
-	blocks_head.first_empty_slot = slot;
-	address_empties_it->second++;
-	assert(address_empties_it->second > 0 &&
-			address_empties_it->second <= blocks_head.slots_in_a_block_);
+	if (object_size < sizeof(void*)) {
+		object_size = sizeof(void*);
+	}
+	else {
+		const std::size_t align = alignof(void*);
+		object_size = (object_size + align - 1) & ~(align - 1);
+	}
+	BlocksHead* head = FindHead(object_size);
+	assert(head != nullptr);
+#ifndef NDEBUG
+	{
+		std::size_t idx = FindBlockIndex(head->blocks, p);
+		assert(static_cast<std::size_t>(reinterpret_cast<const char*>(p) -
+			reinterpret_cast<const char*>(head->blocks[idx])) % object_size == 0);
+	}
+#endif
+	*reinterpret_cast<void**>(p) = head->first_empty_slot;
+	head->first_empty_slot = p;
 #else
 	(void)object_size;
 	delete[] reinterpret_cast<char*>(p);
@@ -200,40 +232,47 @@ void BlocksAllocator::Deallocate(void* p, std::size_t object_size) {
 }
 
 
-void BlocksAllocator::ReleaseFreeBlocks() {
-	for (auto& size_block_pair : size_to_blocks_) {
-		BlocksHead& blocks_head = size_block_pair.second;
-		void** current = &blocks_head.first_empty_slot;
-		while (*current != nullptr) {
-			auto address_empties_it =
-				blocks_head.address_to_empty_slot_number.upper_bound(reinterpret_cast<Block*>(*current));
-			assert(address_empties_it != blocks_head.address_to_empty_slot_number.begin());
-			address_empties_it--;
-			assert(address_empties_it->first <= reinterpret_cast<Block*>(*current) &&
-				(std::size_t)(reinterpret_cast<char*>(*current) -
-					reinterpret_cast<char*>(address_empties_it->first)) < kBlockSize);
-			assert((std::size_t)(reinterpret_cast<char*>(*current) -
-				reinterpret_cast<char*>(address_empties_it->first)) % size_block_pair.first == 0);
-			assert(address_empties_it->second > 0 &&
-					address_empties_it->second <= blocks_head.slots_in_a_block_);
-			if (address_empties_it->second >= blocks_head.slots_in_a_block_) {
-				*current = **reinterpret_cast<void***>(current);
+inline void BlocksAllocator::ReleaseFreeBlocks() {
+	for (auto& head : size_classes_) {
+		if (head.blocks.empty() || head.first_empty_slot == nullptr) {
+			continue;
+		}
+		const std::size_t slots_in_a_block = kBlockSize / head.object_size;
+		std::vector<std::size_t> empty_counts(head.blocks.size(), 0);
+		bool has_free_block = false;
+		void* cur = head.first_empty_slot;
+		while (cur != nullptr) {
+			std::size_t idx = FindBlockIndex(head.blocks, cur);
+			assert(static_cast<std::size_t>(reinterpret_cast<const char*>(cur) -
+				reinterpret_cast<const char*>(head.blocks[idx])) % head.object_size == 0);
+			if (++empty_counts[idx] >= slots_in_a_block) {
+				has_free_block = true;
+			}
+			cur = *reinterpret_cast<void**>(cur);
+		}
+		if (!has_free_block) {
+			continue;
+		}
+		void** link = &head.first_empty_slot;
+		while (*link != nullptr) {
+			std::size_t idx = FindBlockIndex(head.blocks, *link);
+			if (empty_counts[idx] >= slots_in_a_block) {
+				*link = **reinterpret_cast<void***>(link);
 			}
 			else {
-				current = *reinterpret_cast<void***>(current);
+				link = *reinterpret_cast<void***>(link);
 			}
 		}
-		auto address_empties_it = blocks_head.address_to_empty_slot_number.begin();
-		while (address_empties_it != blocks_head.address_to_empty_slot_number.end()) {
-			if (address_empties_it->second >= blocks_head.slots_in_a_block_) {
-				auto prev_address_empties_it = address_empties_it;
-				address_empties_it++;
-				blocks_head.address_to_empty_slot_number.erase(prev_address_empties_it);
+		std::size_t write_idx = 0;
+		for (std::size_t i = 0; i < head.blocks.size(); i++) {
+			if (empty_counts[i] >= slots_in_a_block) {
+				delete head.blocks[i];
 			}
 			else {
-				address_empties_it++;
+				head.blocks[write_idx++] = head.blocks[i];
 			}
 		}
+		head.blocks.resize(write_idx);
 	}
 }
 
@@ -267,6 +306,7 @@ template <typename U>
 BlocksAllocatorAdaptor<T>&
 BlocksAllocatorAdaptor<T>::operator=(const BlocksAllocatorAdaptor<U>& other) {
 	allocator_ = other.allocator_;
+	return *this;
 }
 
 template <typename T>
@@ -319,21 +359,31 @@ enum class ChildPosition {
 
 
 template <typename ObjectT>
+struct ObjectChunk {
+	static const std::size_t kCapacity = 7;
+
+	ObjectChunk<ObjectT>* next;
+	ObjectT* slots[kCapacity];
+};
+
+
+
+template <typename ObjectT>
 struct TreeNode {
 	using Object = ObjectT;
-	using ObjectContainer =
-		std::forward_list<Object*, BlocksAllocatorAdaptor<Object*>>;
+	static_assert(sizeof(ObjectChunk<Object>) <= BlocksAllocator::kMaxAllowedAlloc,
+		"ObjectChunk exceeds BlocksAllocator::kMaxAllowedAlloc");
 
-	TreeNode(BlocksAllocator& allocator) :
+	TreeNode(BlocksAllocator&) :
 		top_left(nullptr), top_right(nullptr), bottom_right(nullptr),
-		bottom_left(nullptr), objects(BlocksAllocatorAdaptor<Object*>(allocator))
+		bottom_left(nullptr), objects_head(nullptr)
 	{}
 
 	TreeNode<Object>* top_left;
 	TreeNode<Object>* top_right;
 	TreeNode<Object>* bottom_right;
 	TreeNode<Object>* bottom_left;
-	ObjectContainer objects;
+	ObjectChunk<Object>* objects_head;
 };
 
 
@@ -387,6 +437,8 @@ public:
 	void GoTopRight();
 	void GoBottomRight();
 	void GoBottomLeft();
+	void GoChild(TreeNode<Object>* child, ChildPosition child_pos,
+		const BoundingBox<Number>& child_bounds);
 
 private:
 	using ForwardTreeTraversal<Number, Object>::position_;
@@ -418,16 +470,22 @@ public:
 	void Next();
 
 private:
+	using BoundSum = typename std::decay<
+		decltype(std::declval<const Number&>() + std::declval<const Number&>())>::type;
 	enum class FitType {kNoFit = 0, kPartialFit, kFreeRide};
 
-	bool CurrentObjectFits() const;
-	FitType CurrentNodeFits() const;
+	FitType NodeFits(const BoundingBox<Number>& node_bounds) const;
 
 	typename LooseQuadtree<Number, Object, BoundingBoxExtractor>::Impl* quadtree_;
 	detail::FullTreeTraversal<Number, Object> traversal_;
-	typename detail::TreeNode<Object>::ObjectContainer::iterator object_iterator_;
-	typename detail::TreeNode<Object>::ObjectContainer::iterator object_iterator_before_;
+	detail::ObjectChunk<Object>* object_chunk_;
+	detail::ObjectChunk<Object>* object_chunk_prev_;
+	std::size_t object_slot_;
+	bool chunk_has_live_;
+	Object* current_object_;
 	BoundingBox<Number> query_region_;
+	BoundSum query_right_;
+	BoundSum query_bottom_;
 	QueryType query_type_;
 	int free_ride_from_level_;
 };
@@ -688,6 +746,21 @@ GoBottomLeft() {
 template <typename NumberT, typename ObjectT>
 void
 	detail::FullTreeTraversal<NumberT, ObjectT>::
+GoChild(TreeNode<Object>* child, ChildPosition child_pos,
+		const BoundingBox<Number>& child_bounds) {
+	assert((size_t)depth_ == position_stack_.size());
+	assert(child != nullptr);
+	position_.current_child = child_pos;
+	position_stack_.emplace_back(position_);
+	position_.bounding_box = child_bounds;
+	position_.node = child;
+	position_.current_child = ChildPosition::kNone;
+	depth_++;
+}
+
+template <typename NumberT, typename ObjectT>
+void
+	detail::FullTreeTraversal<NumberT, ObjectT>::
 GoUp() {
 	assert((size_t)depth_ == position_stack_.size() && depth_ > 0);
 	position_ = position_stack_.back();
@@ -699,7 +772,10 @@ GoUp() {
 
 template <typename NumberT, typename ObjectT, typename BoundingBoxExtractorT>
 	LooseQuadtree<NumberT, ObjectT, BoundingBoxExtractorT>::Query::Impl::
-Impl() : quadtree_(nullptr), query_region_(0,0,0,0),
+Impl() : quadtree_(nullptr),
+	object_chunk_(nullptr), object_chunk_prev_(nullptr), object_slot_(0),
+	chunk_has_live_(false), current_object_(nullptr),
+	query_region_(0,0,0,0), query_right_(0), query_bottom_(0),
 	query_type_(QueryType::kEndOfQuery),
 	free_ride_from_level_(LooseQuadtree<Number, Object, BoundingBoxExtractor>::Impl::kInternalMaxDepth) {
 }
@@ -713,6 +789,8 @@ Acquire(typename LooseQuadtree<Number, Object, BoundingBoxExtractor>::Impl* quad
 	assert(query_type != QueryType::kEndOfQuery);
 	quadtree_ = quadtree;
 	query_region_ = *query_region;
+	query_right_ = query_region_.left + query_region_.width;
+	query_bottom_ = query_region_.top + query_region_.height;
 	query_type_ = query_type;
 	free_ride_from_level_ =
 		LooseQuadtree<Number, Object, BoundingBoxExtractor>::Impl::kInternalMaxDepth;
@@ -722,7 +800,11 @@ Acquire(typename LooseQuadtree<Number, Object, BoundingBoxExtractor>::Impl* quad
 	else {
 		quadtree_->running_queries_++;
 		traversal_.StartAt(quadtree->root_, quadtree->bounding_box_);
-		object_iterator_ = traversal_.GetNode()->objects.before_begin();
+		object_chunk_prev_ = nullptr;
+		object_chunk_ = traversal_.GetNode()->objects_head;
+		object_slot_ = 0;
+		chunk_has_live_ = false;
+		current_object_ = nullptr;
 		Next();
 	}
 }
@@ -757,7 +839,7 @@ ObjectT*
 GetCurrent() const {
 	assert(!IsAvailable());
 	assert(!EndOfQuery());
-	return *object_iterator_;
+	return current_object_;
 }
 
 template <typename NumberT, typename ObjectT, typename BoundingBoxExtractorT>
@@ -767,219 +849,368 @@ Next() {
 	assert(!IsAvailable());
 	assert(!EndOfQuery());
 	do {
-		object_iterator_before_ = object_iterator_;
-		object_iterator_++;
-		if (object_iterator_ == traversal_.GetNode()->objects.end()) {
-			do {
-				switch (traversal_.GetNodeCurrentChild()) {
-				case detail::ChildPosition::kNone:
-					if (traversal_.GetNode()->top_left == nullptr) {
-						traversal_.SetNodeCurrentChild(detail::ChildPosition::kTopLeft);
-						continue;
-					}
-					else {
-						traversal_.GoTopLeft();
-					}
-					break;
-				case detail::ChildPosition::kTopLeft:
-					if (traversal_.GetNode()->top_right == nullptr) {
-						traversal_.SetNodeCurrentChild(detail::ChildPosition::kTopRight);
-						continue;
-					}
-					else {
-						traversal_.GoTopRight();
-					}
-					break;
-				case detail::ChildPosition::kTopRight:
-					if (traversal_.GetNode()->bottom_right == nullptr) {
-						traversal_.SetNodeCurrentChild(detail::ChildPosition::kBottomRight);
-						continue;
-					}
-					else {
-						traversal_.GoBottomRight();
-					}
-					break;
-				case detail::ChildPosition::kBottomRight:
-					if (traversal_.GetNode()->bottom_left == nullptr) {
-						traversal_.SetNodeCurrentChild(detail::ChildPosition::kBottomLeft);
-						continue;
-					}
-					else {
-						traversal_.GoBottomLeft();
-					}
-					break;
-				case detail::ChildPosition::kBottomLeft:
-
-#ifndef NDEBUG
-					int running_queries = 0;
-					for (auto& query : quadtree_->query_pool_) {
-						if (!query.IsAvailable() && !query.EndOfQuery()) running_queries++;
-					}
-					assert(running_queries == quadtree_->running_queries_);
-#endif
-
-					//only run this if no parallel queries are running
-					if (traversal_.GetDepth() > quadtree_->maximal_depth_ &&
-							quadtree_->running_queries_ == 1) {
-						typename detail::TreeNode<Object>::ObjectContainer& objects =
-								traversal_.GetNode()->objects;
-						auto iterator = objects.begin();
-						while (iterator != objects.end()) {
-							if (*iterator != nullptr) {
-								quadtree_->Update(*iterator);
-								assert(*iterator == nullptr);
-							}
-							iterator++;
+		if (object_chunk_ != nullptr) {
+			const bool in_free_ride = (traversal_.GetDepth() >= free_ride_from_level_);
+			detail::ObjectChunk<Object>* chunk = object_chunk_;
+			std::size_t slot = object_slot_;
+			bool has_live = chunk_has_live_;
+			while (chunk != nullptr) {
+				if (in_free_ride) {
+					while (slot < detail::ObjectChunk<Object>::kCapacity) {
+						Object* obj = chunk->slots[slot++];
+						if (obj != nullptr) {
+							object_chunk_ = chunk;
+							object_slot_ = slot;
+							chunk_has_live_ = true;
+							current_object_ = obj;
+							return;
 						}
-						objects.clear();
 					}
-
-					if (traversal_.GetDepth() > 0) {
-						bool remove_node = (traversal_.GetNode()->objects.empty() &&
-								traversal_.GetNode()->top_left == nullptr &&
-								traversal_.GetNode()->top_right == nullptr &&
-								traversal_.GetNode()->bottom_right == nullptr &&
-								traversal_.GetNode()->bottom_left == nullptr);
-						detail::TreeNode<Object>* node = traversal_.GetNode();
-						traversal_.GoUp();
-
-						// if the node is empty no other queries can be invalidated by deleting
-						if (remove_node) {
-							switch (traversal_.GetNodeCurrentChild()) {
-							case detail::ChildPosition::kTopLeft:
-								traversal_.GetNode()->top_left = nullptr;
-								break;
-							case detail::ChildPosition::kTopRight:
-								traversal_.GetNode()->top_right = nullptr;
-								break;
-							case detail::ChildPosition::kBottomRight:
-								traversal_.GetNode()->bottom_right = nullptr;
-								break;
-							case detail::ChildPosition::kBottomLeft:
-								traversal_.GetNode()->bottom_left = nullptr;
-								break;
-							case detail::ChildPosition::kNone:
-								assert(false);
-							}
-							quadtree_->allocator_.Delete(node);
-						}
-
-						if (free_ride_from_level_ == traversal_.GetDepth() + 1) {
-							free_ride_from_level_ =
-								LooseQuadtree<Number, Object,
-									BoundingBoxExtractor>::Impl::kInternalMaxDepth;
-						}
-						continue;
-					}
-					else {
-						// if the root is empty no other queries can be invalidated by deleting
-						if (traversal_.GetNode()->objects.empty() &&
-								traversal_.GetNode()->top_left == nullptr &&
-								traversal_.GetNode()->top_right == nullptr &&
-								traversal_.GetNode()->bottom_right == nullptr &&
-								traversal_.GetNode()->bottom_left == nullptr) {
-							assert(traversal_.GetNode() == quadtree_->root_);
-							assert(quadtree_->GetSize() == 0);
-							assert(quadtree_->object_pointers_.size() == 0);
-							quadtree_->allocator_.Delete(quadtree_->root_);
-							quadtree_->root_ = nullptr;
-							quadtree_->bounding_box_ = BoundingBox<Number>(0,0,0,0);
-						}
-
-						quadtree_->running_queries_--;
-						query_type_ = QueryType::kEndOfQuery;
-						return;
-					}
-					break;
 				}
-				assert(traversal_.GetNodeCurrentChild() == detail::ChildPosition::kNone);
-				{
-					FitType fit = FitType::kPartialFit;
-					if (traversal_.GetDepth() >= free_ride_from_level_ ||
-							(fit = CurrentNodeFits()) != FitType::kNoFit) {
-						if (fit == FitType::kFreeRide) {
+				else {
+					switch (query_type_) {
+					case QueryType::kIntersects:
+						while (slot < detail::ObjectChunk<Object>::kCapacity) {
+							Object* obj = chunk->slots[slot++];
+							if (obj == nullptr) continue;
+							has_live = true;
+							BoundingBox<Number> object_bounds(0, 0, 0, 0);
+							BoundingBoxExtractor::ExtractBoundingBox(obj, &object_bounds);
+							if (!(query_right_ <= object_bounds.left ||
+									object_bounds.left + object_bounds.width <= query_region_.left ||
+									query_bottom_ <= object_bounds.top ||
+									object_bounds.top + object_bounds.height <= query_region_.top)) {
+								object_chunk_ = chunk;
+								object_slot_ = slot;
+								chunk_has_live_ = true;
+								current_object_ = obj;
+								return;
+							}
+						}
+						break;
+					case QueryType::kInside:
+						while (slot < detail::ObjectChunk<Object>::kCapacity) {
+							Object* obj = chunk->slots[slot++];
+							if (obj == nullptr) continue;
+							has_live = true;
+							BoundingBox<Number> object_bounds(0, 0, 0, 0);
+							BoundingBoxExtractor::ExtractBoundingBox(obj, &object_bounds);
+							if (query_region_.left <= object_bounds.left &&
+									query_right_ >= object_bounds.left + object_bounds.width &&
+									query_region_.top <= object_bounds.top &&
+									query_bottom_ >= object_bounds.top + object_bounds.height) {
+								object_chunk_ = chunk;
+								object_slot_ = slot;
+								chunk_has_live_ = true;
+								current_object_ = obj;
+								return;
+							}
+						}
+						break;
+					case QueryType::kContains:
+						while (slot < detail::ObjectChunk<Object>::kCapacity) {
+							Object* obj = chunk->slots[slot++];
+							if (obj == nullptr) continue;
+							has_live = true;
+							BoundingBox<Number> object_bounds(0, 0, 0, 0);
+							BoundingBoxExtractor::ExtractBoundingBox(obj, &object_bounds);
+							if (object_bounds.left <= query_region_.left &&
+									object_bounds.left + object_bounds.width >= query_right_ &&
+									object_bounds.top <= query_region_.top &&
+									object_bounds.top + object_bounds.height >= query_bottom_) {
+								object_chunk_ = chunk;
+								object_slot_ = slot;
+								chunk_has_live_ = true;
+								current_object_ = obj;
+								return;
+							}
+						}
+						break;
+					case QueryType::kEndOfQuery:
+						assert(false);
+						break;
+					}
+				}
+				detail::ObjectChunk<Object>* next_chunk = chunk->next;
+				// Unlink completely empty chunks only when no parallel query can hold a pointer to them
+				if (!has_live && quadtree_->running_queries_ == 1) {
+					if (object_chunk_prev_ == nullptr) {
+						traversal_.GetNode()->objects_head = next_chunk;
+					}
+					else {
+						object_chunk_prev_->next = next_chunk;
+					}
+					quadtree_->allocator_.Delete(chunk);
+				}
+				else {
+					object_chunk_prev_ = chunk;
+				}
+				chunk = next_chunk;
+				slot = 0;
+				has_live = false;
+			}
+			object_chunk_ = nullptr;
+			object_slot_ = 0;
+			chunk_has_live_ = false;
+		}
+
+		do {
+			detail::TreeNode<Object>* node = traversal_.GetNode();
+			const BoundingBox<Number>& pbox = traversal_.GetNodeBoundingBox();
+			const bool parent_free_ride = (traversal_.GetDepth() >= free_ride_from_level_);
+			Number half_w =
+				(Number)((typename detail::MakeDistance<Number>::Type)pbox.width / 2);
+			Number half_h =
+				(Number)((typename detail::MakeDistance<Number>::Type)pbox.height / 2);
+			bool descended = false;
+			switch (traversal_.GetNodeCurrentChild()) {
+			case detail::ChildPosition::kNone:
+				if (node->top_left != nullptr) {
+					BoundingBox<Number> cbox(pbox.left, pbox.top, half_w, half_h);
+					FitType fit = parent_free_ride ? FitType::kPartialFit : NodeFits(cbox);
+					if (fit != FitType::kNoFit) {
+						traversal_.GoChild(node->top_left, detail::ChildPosition::kTopLeft, cbox);
+						if (!parent_free_ride && fit == FitType::kFreeRide) {
 							free_ride_from_level_ = traversal_.GetDepth();
 						}
-					}
-					else {
-						traversal_.SetNodeCurrentChild(detail::ChildPosition::kBottomLeft);
-						continue;
+						descended = true;
+						break;
 					}
 				}
-				object_iterator_ = traversal_.GetNode()->objects.before_begin();
-				break;
-			} while (true);
-		}
-		else if (*object_iterator_ == nullptr) {
-			// other queries also cannot stop on an empty object,
-			// so we are not invalidating any iterators/queries with this
-			traversal_.GetNode()->objects.erase_after(object_iterator_before_);
-			object_iterator_ = object_iterator_before_;
-		}
-		else {
-			if (traversal_.GetDepth() >= free_ride_from_level_ ||
-					CurrentObjectFits()) {
+				// fall through
+			case detail::ChildPosition::kTopLeft:
+				if (node->top_right != nullptr) {
+					Number right = (Number)(pbox.left + pbox.width);
+					Number new_left = (Number)(pbox.left + half_w);
+					BoundingBox<Number> cbox(new_left, pbox.top,
+						(Number)(right - new_left), half_h);
+					FitType fit = parent_free_ride ? FitType::kPartialFit : NodeFits(cbox);
+					if (fit != FitType::kNoFit) {
+						traversal_.GoChild(node->top_right, detail::ChildPosition::kTopRight, cbox);
+						if (!parent_free_ride && fit == FitType::kFreeRide) {
+							free_ride_from_level_ = traversal_.GetDepth();
+						}
+						descended = true;
+						break;
+					}
+				}
+				// fall through
+			case detail::ChildPosition::kTopRight:
+				if (node->bottom_right != nullptr) {
+					Number right = (Number)(pbox.left + pbox.width);
+					Number new_left = (Number)(pbox.left + half_w);
+					Number bottom = (Number)(pbox.top + pbox.height);
+					Number new_top = (Number)(pbox.top + half_h);
+					BoundingBox<Number> cbox(new_left, new_top,
+						(Number)(right - new_left), (Number)(bottom - new_top));
+					FitType fit = parent_free_ride ? FitType::kPartialFit : NodeFits(cbox);
+					if (fit != FitType::kNoFit) {
+						traversal_.GoChild(node->bottom_right,
+							detail::ChildPosition::kBottomRight, cbox);
+						if (!parent_free_ride && fit == FitType::kFreeRide) {
+							free_ride_from_level_ = traversal_.GetDepth();
+						}
+						descended = true;
+						break;
+					}
+				}
+				// fall through
+			case detail::ChildPosition::kBottomRight:
+				if (node->bottom_left != nullptr) {
+					Number bottom = (Number)(pbox.top + pbox.height);
+					Number new_top = (Number)(pbox.top + half_h);
+					BoundingBox<Number> cbox(pbox.left, new_top,
+						half_w, (Number)(bottom - new_top));
+					FitType fit = parent_free_ride ? FitType::kPartialFit : NodeFits(cbox);
+					if (fit != FitType::kNoFit) {
+						traversal_.GoChild(node->bottom_left,
+							detail::ChildPosition::kBottomLeft, cbox);
+						if (!parent_free_ride && fit == FitType::kFreeRide) {
+							free_ride_from_level_ = traversal_.GetDepth();
+						}
+						descended = true;
+						break;
+					}
+				}
+				// fall through
+			case detail::ChildPosition::kBottomLeft:
 				break;
 			}
-		}
-	} while (true);
-}
+			if (descended) {
+				object_chunk_prev_ = nullptr;
+				object_chunk_ = traversal_.GetNode()->objects_head;
+				object_slot_ = 0;
+				chunk_has_live_ = false;
+				break;
+			}
 
-template <typename NumberT, typename ObjectT, typename BoundingBoxExtractorT>
-bool
-	LooseQuadtree<NumberT, ObjectT, BoundingBoxExtractorT>::Query::Impl::
-CurrentObjectFits() const {
-	BoundingBox<Number> object_bounds(0,0,0,0);
-	BoundingBoxExtractor::ExtractBoundingBox(GetCurrent(), &object_bounds);
-	switch (query_type_) {
-	case QueryType::kIntersects:
-		return query_region_.Intersects(object_bounds);
-	case QueryType::kInside:
-		return query_region_.Contains(object_bounds);
-	case QueryType::kContains:
-		return object_bounds.Contains(query_region_);
-	case QueryType::kEndOfQuery:
-		assert(false);
-	}
-	return false;
+#ifndef NDEBUG
+			{
+				int running_queries = 0;
+				for (auto& query : quadtree_->query_pool_) {
+					if (!query.IsAvailable() && !query.EndOfQuery()) running_queries++;
+				}
+				assert(running_queries == quadtree_->running_queries_);
+			}
+#endif
+
+			//only run this if no parallel queries are running
+			if (traversal_.GetDepth() > quadtree_->maximal_depth_ &&
+					quadtree_->running_queries_ == 1) {
+				detail::ObjectChunk<Object>* c = node->objects_head;
+				node->objects_head = nullptr;
+				while (c != nullptr) {
+					detail::ObjectChunk<Object>* next_c = c->next;
+					for (std::size_t i = 0; i < detail::ObjectChunk<Object>::kCapacity; i++) {
+						if (c->slots[i] != nullptr) {
+							quadtree_->Update(c->slots[i]);
+							assert(c->slots[i] == nullptr);
+						}
+					}
+					quadtree_->allocator_.Delete(c);
+					c = next_c;
+				}
+			}
+
+			if (traversal_.GetDepth() > 0) {
+				bool remove_node = (node->objects_head == nullptr &&
+						node->top_left == nullptr &&
+						node->top_right == nullptr &&
+						node->bottom_right == nullptr &&
+						node->bottom_left == nullptr);
+				traversal_.GoUp();
+
+				// if the node is empty no other queries can be invalidated by deleting
+				if (remove_node) {
+					switch (traversal_.GetNodeCurrentChild()) {
+					case detail::ChildPosition::kTopLeft:
+						traversal_.GetNode()->top_left = nullptr;
+						break;
+					case detail::ChildPosition::kTopRight:
+						traversal_.GetNode()->top_right = nullptr;
+						break;
+					case detail::ChildPosition::kBottomRight:
+						traversal_.GetNode()->bottom_right = nullptr;
+						break;
+					case detail::ChildPosition::kBottomLeft:
+						traversal_.GetNode()->bottom_left = nullptr;
+						break;
+					case detail::ChildPosition::kNone:
+						assert(false);
+					}
+					quadtree_->allocator_.Delete(node);
+				}
+
+				if (free_ride_from_level_ == traversal_.GetDepth() + 1) {
+					free_ride_from_level_ =
+						LooseQuadtree<Number, Object,
+							BoundingBoxExtractor>::Impl::kInternalMaxDepth;
+				}
+				continue;
+			}
+			else {
+				// if the root is empty no other queries can be invalidated by deleting
+				if (node->objects_head == nullptr &&
+						node->top_left == nullptr &&
+						node->top_right == nullptr &&
+						node->bottom_right == nullptr &&
+						node->bottom_left == nullptr) {
+					assert(node == quadtree_->root_);
+					assert(quadtree_->GetSize() == 0);
+					assert(quadtree_->object_pointers_.size() == 0);
+					quadtree_->allocator_.Delete(quadtree_->root_);
+					quadtree_->root_ = nullptr;
+					quadtree_->bounding_box_ = BoundingBox<Number>(0,0,0,0);
+				}
+
+				quadtree_->running_queries_--;
+				query_type_ = QueryType::kEndOfQuery;
+				return;
+			}
+		} while (true);
+	} while (true);
 }
 
 template <typename NumberT, typename ObjectT, typename BoundingBoxExtractorT>
 auto
 	LooseQuadtree<NumberT, ObjectT, BoundingBoxExtractorT>::Query::Impl::
-CurrentNodeFits() const -> FitType {
-	const BoundingBox<Number>& node_bounds = traversal_.GetNodeBoundingBox();
-	BoundingBox<Number> extended_bounds = node_bounds;
-	Number half_width =
-		(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.width / 2);
-	Number half_height =
-		(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.height / 2);
-	extended_bounds.width = (Number)(extended_bounds.width * 2);
-	extended_bounds.height = (Number)(extended_bounds.height * 2);
-	extended_bounds.left = (Number)(extended_bounds.left - half_width);
-	extended_bounds.top = (Number)(extended_bounds.top - half_height);
+NodeFits(const BoundingBox<Number>& node_bounds) const -> FitType {
 	switch (query_type_) {
-	case QueryType::kIntersects:
-		if (!query_region_.Intersects(extended_bounds)) {
+	case QueryType::kIntersects: {
+		Number half_width =
+			(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.width / 2);
+		Number half_height =
+			(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.height / 2);
+		BoundingBox<Number> extended_bounds(
+			(Number)(node_bounds.left - half_width),
+			(Number)(node_bounds.top - half_height),
+			(Number)(node_bounds.width * 2),
+			(Number)(node_bounds.height * 2));
+		if (query_right_ <= extended_bounds.left ||
+				extended_bounds.left + extended_bounds.width <= query_region_.left ||
+				query_bottom_ <= extended_bounds.top ||
+				extended_bounds.top + extended_bounds.height <= query_region_.top) {
 			return FitType::kNoFit;
 		}
-		else if (query_region_.Contains(node_bounds)) {
+		if (query_region_.left <= node_bounds.left &&
+				query_right_ >= node_bounds.left + node_bounds.width &&
+				query_region_.top <= node_bounds.top &&
+				query_bottom_ >= node_bounds.top + node_bounds.height) {
 			return FitType::kFreeRide;
 		}
 		return FitType::kPartialFit;
-	case QueryType::kInside:
-		if (!query_region_.Intersects(node_bounds)) {
+	}
+	case QueryType::kInside: {
+		if (query_right_ <= node_bounds.left ||
+				node_bounds.left + node_bounds.width <= query_region_.left ||
+				query_bottom_ <= node_bounds.top ||
+				node_bounds.top + node_bounds.height <= query_region_.top) {
 			return FitType::kNoFit;
 		}
-		else if (query_region_.Contains(extended_bounds)) {
+		Number half_width =
+			(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.width / 2);
+		Number half_height =
+			(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.height / 2);
+		BoundingBox<Number> extended_bounds(
+			(Number)(node_bounds.left - half_width),
+			(Number)(node_bounds.top - half_height),
+			(Number)(node_bounds.width * 2),
+			(Number)(node_bounds.height * 2));
+		if (query_region_.left <= extended_bounds.left &&
+				query_right_ >= extended_bounds.left + extended_bounds.width &&
+				query_region_.top <= extended_bounds.top &&
+				query_bottom_ >= extended_bounds.top + extended_bounds.height) {
 			return FitType::kFreeRide;
 		}
 		return FitType::kPartialFit;
-	case QueryType::kContains:
-		if (!extended_bounds.Contains(query_region_)) {
+	}
+	case QueryType::kContains: {
+		// Every object in this subtree has width and height <= max(node_bounds.width, node_bounds.height).
+		// By monotonicity of addition (both integer and IEEE-754), if query.left + max_bb < query_right_
+		// (or vertically for height), no object with obj.left <= query.left can reach query_right_.
+		Number max_bb = node_bounds.width >= node_bounds.height ?
+			node_bounds.width : node_bounds.height;
+		if ((max_bb < query_region_.width && query_region_.left + max_bb < query_right_) ||
+				(max_bb < query_region_.height && query_region_.top + max_bb < query_bottom_)) {
+			return FitType::kNoFit;
+		}
+		Number half_width =
+			(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.width / 2);
+		Number half_height =
+			(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.height / 2);
+		BoundingBox<Number> extended_bounds(
+			(Number)(node_bounds.left - half_width),
+			(Number)(node_bounds.top - half_height),
+			(Number)(node_bounds.width * 2),
+			(Number)(node_bounds.height * 2));
+		if (!(extended_bounds.left <= query_region_.left &&
+				extended_bounds.left + extended_bounds.width >= query_right_ &&
+				extended_bounds.top <= query_region_.top &&
+				extended_bounds.top + extended_bounds.height >= query_bottom_)) {
 			return FitType::kNoFit;
 		}
 		return FitType::kPartialFit;
+	}
 	case QueryType::kEndOfQuery:
 		assert(false);
 	}
@@ -997,7 +1228,6 @@ Impl() :
 	number_of_objects_(0), maximal_depth_(kInternalMinDepth),
 	running_queries_(0) {
 	assert(maximal_depth_ < kInternalMaxDepth);
-	//object_pointers_.reserve(64);
 }
 
 template <typename NumberT, typename ObjectT, typename BoundingBoxExtractorT>
@@ -1010,12 +1240,18 @@ template <typename NumberT, typename ObjectT, typename BoundingBoxExtractorT>
 bool
 	LooseQuadtree<NumberT, ObjectT, BoundingBoxExtractorT>::Impl::
 Insert(Object* object) {
-	bool was_removed = Remove(object);
+	auto it = object_pointers_.find(object);
+	if (it != object_pointers_.end()) {
+		assert(*(it->second) == it->first);
+		*(it->second) = nullptr;
+		it->second = InsertIntoTree(object);
+		return false;
+	}
 	Object** place = InsertIntoTree(object);
 	object_pointers_.emplace(object, place);
 	number_of_objects_++;
 	RecalculateMaximalDepth();
-	return !was_removed;
+	return true;
 }
 
 template <typename NumberT, typename ObjectT, typename BoundingBoxExtractorT>
@@ -1151,6 +1387,13 @@ DeleteTree() {
 			trav.GoBottomLeft();
 		}
 		else {
+			detail::ObjectChunk<Object>* c = node->objects_head;
+			while (c != nullptr) {
+				detail::ObjectChunk<Object>* next_c = c->next;
+				allocator_.Delete(c);
+				c = next_c;
+			}
+			node->objects_head = nullptr;
 			if (trav.GetDepth() > 0) {
 				trav.GoUp();
 				switch (trav.GetNodeCurrentChild()) {
@@ -1280,40 +1523,34 @@ InsertIntoTree(Object* object) {
 			Number node_center_y = (Number)(node_bounds.top +
 				(Number)((typename detail::MakeDistance<Number>::Type)node_bounds.height / 2));
 
-			detail::TreeNode<Object>** direction;
+			detail::TreeNode<Object>* cur_node = trav.GetNode();
 			if (object_center_x < node_center_x) {
 				if (object_center_y < node_center_y) {
-					direction = &trav.GetNode()->top_left;
+					if (cur_node->top_left == nullptr) {
+						cur_node->top_left = allocator_.New<detail::TreeNode<Object>>(allocator_);
+					}
+					trav.GoTopLeft();
 				}
 				else {
-					direction = &trav.GetNode()->bottom_left;
+					if (cur_node->bottom_left == nullptr) {
+						cur_node->bottom_left = allocator_.New<detail::TreeNode<Object>>(allocator_);
+					}
+					trav.GoBottomLeft();
 				}
 			}
 			else {
 				if (object_center_y < node_center_y) {
-					direction = &trav.GetNode()->top_right;
+					if (cur_node->top_right == nullptr) {
+						cur_node->top_right = allocator_.New<detail::TreeNode<Object>>(allocator_);
+					}
+					trav.GoTopRight();
 				}
 				else {
-					direction = &trav.GetNode()->bottom_right;
+					if (cur_node->bottom_right == nullptr) {
+						cur_node->bottom_right = allocator_.New<detail::TreeNode<Object>>(allocator_);
+					}
+					trav.GoBottomRight();
 				}
-			}
-
-			if (*direction == nullptr) {
-				*direction = allocator_.New<detail::TreeNode<Object>>(allocator_);
-			}
-
-			if (*direction == trav.GetNode()->top_left) {
-				trav.GoTopLeft();
-			}
-			else if (*direction == trav.GetNode()->top_right) {
-				trav.GoTopRight();
-			}
-			else if (*direction == trav.GetNode()->bottom_right) {
-				trav.GoBottomRight();
-			}
-			else {
-				assert(*direction == trav.GetNode()->bottom_left);
-				trav.GoBottomLeft();
 			}
 		} while (true);
 
@@ -1330,15 +1567,24 @@ InsertIntoTree(Object* object) {
 		assert(effective_bounds.Contains(object_bounds));
 #endif
 
-		typename detail::TreeNode<Object>::ObjectContainer& objects =
-				trav.GetNode()->objects;
-		if (!objects.empty() && objects.front() == nullptr) {
-			objects.front() = object;
+		detail::TreeNode<Object>* target = trav.GetNode();
+		detail::ObjectChunk<Object>* head = target->objects_head;
+		if (head != nullptr) {
+			for (std::size_t i = 0; i < detail::ObjectChunk<Object>::kCapacity; i++) {
+				if (head->slots[i] == nullptr) {
+					head->slots[i] = object;
+					return &head->slots[i];
+				}
+			}
 		}
-		else {
-			objects.emplace_front(object);
+		detail::ObjectChunk<Object>* chunk = allocator_.New<detail::ObjectChunk<Object>>();
+		chunk->next = head;
+		chunk->slots[0] = object;
+		for (std::size_t i = 1; i < detail::ObjectChunk<Object>::kCapacity; i++) {
+			chunk->slots[i] = nullptr;
 		}
-		return &objects.front();
+		target->objects_head = chunk;
+		return &chunk->slots[0];
 	}
 	else {
 		assert(number_of_objects_ == 0);
@@ -1354,8 +1600,14 @@ InsertIntoTree(Object* object) {
 			assert(bounding_box_.top < bounding_box_.top + bounding_box_.height);
 		}
 		root_ = allocator_.New<detail::TreeNode<Object>>(allocator_);
-		root_->objects.emplace_front(object);
-		return &root_->objects.front();
+		detail::ObjectChunk<Object>* chunk = allocator_.New<detail::ObjectChunk<Object>>();
+		chunk->next = nullptr;
+		chunk->slots[0] = object;
+		for (std::size_t i = 1; i < detail::ObjectChunk<Object>::kCapacity; i++) {
+			chunk->slots[i] = nullptr;
+		}
+		root_->objects_head = chunk;
+		return &chunk->slots[0];
 	}
 }
 

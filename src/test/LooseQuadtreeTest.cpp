@@ -1,9 +1,13 @@
 #include "LooseQuadtree.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 using namespace loose_quadtree;
@@ -651,7 +655,7 @@ void StressTest() {
 				BoundingBox<NumberT>* obj = query.GetCurrent();
 				ASSERT(query_region.Intersects(*obj));
 				std::size_t id = (std::size_t)(obj - &objects[0]);
-				ASSERT(id >= 0 && id < objects_generated);
+				ASSERT(obj >= &objects[0] && id < objects_generated);
 				flags[id] = true;
 				query.Next();
 			}
@@ -665,7 +669,7 @@ void StressTest() {
 				BoundingBox<NumberT>* obj = query.GetCurrent();
 				ASSERT(query_region.Contains(*obj));
 				std::size_t id = (std::size_t)(obj - &objects[0]);
-				ASSERT(id >= 0 && id < objects_generated);
+				ASSERT(obj >= &objects[0] && id < objects_generated);
 				flags[id] = true;
 				query.Next();
 			}
@@ -679,7 +683,7 @@ void StressTest() {
 				BoundingBox<NumberT>* obj = query.GetCurrent();
 				ASSERT(obj->Contains(query_region));
 				std::size_t id = (std::size_t)(obj - &objects[0]);
-				ASSERT(id >= 0 && id < objects_generated);
+				ASSERT(obj >= &objects[0] && id < objects_generated);
 				flags[id] = true;
 				query.Next();
 			}
@@ -690,6 +694,203 @@ void StressTest() {
 		}
 	}
 	lqt.ForceCleanup();
+}
+
+
+
+void TestBlocksAllocator() {
+	detail::BlocksAllocator allocator;
+	struct LiveSlot {
+		void* ptr;
+		std::size_t size;
+		unsigned char tag;
+	};
+	std::vector<LiveSlot> live;
+	// Exercise every size class including < sizeof(void*) and multiple blocks per class
+	const std::size_t test_sizes[] = {1, 4, sizeof(void*), 16, 32, 40, detail::BlocksAllocator::kMaxAllowedAlloc};
+	for (std::size_t s_idx = 0; s_idx < sizeof(test_sizes) / sizeof(test_sizes[0]); s_idx++) {
+		std::size_t sz = test_sizes[s_idx];
+		std::size_t count = (detail::BlocksAllocator::kBlockSize / (sz < sizeof(void*) ? sizeof(void*) : sz)) * 2 + 5;
+		for (std::size_t i = 0; i < count; i++) {
+			void* p = allocator.Allocate(sz);
+			ASSERT(p != nullptr);
+			unsigned char tag = static_cast<unsigned char>((s_idx * 37 + i) & 0xFF);
+			std::memset(p, tag, sz);
+			live.push_back({p, sz, tag});
+		}
+	}
+	// Verify no two live allocations overlap
+	std::vector<std::pair<std::uintptr_t, std::uintptr_t>> intervals;
+	intervals.reserve(live.size());
+	for (const auto& item : live) {
+		std::uintptr_t start = reinterpret_cast<std::uintptr_t>(item.ptr);
+		intervals.push_back({start, start + item.size});
+	}
+	std::sort(intervals.begin(), intervals.end());
+	for (std::size_t i = 1; i < intervals.size(); i++) {
+		ASSERT(intervals[i - 1].second <= intervals[i].first);
+	}
+	// Free the second half of allocations, reclaim empty blocks, verify survivors intact
+	std::size_t keep = live.size() / 3;
+	for (std::size_t i = keep; i < live.size(); i++) {
+		const unsigned char* bytes = reinterpret_cast<const unsigned char*>(live[i].ptr);
+		for (std::size_t b = 0; b < live[i].size; b++) {
+			ASSERT(bytes[b] == live[i].tag);
+		}
+		allocator.Deallocate(live[i].ptr, live[i].size);
+	}
+	live.resize(keep);
+	allocator.ReleaseFreeBlocks();
+	// Free remaining allocations, reclaim all blocks, then allocate again
+	for (const auto& item : live) {
+		const unsigned char* bytes = reinterpret_cast<const unsigned char*>(item.ptr);
+		for (std::size_t b = 0; b < item.size; b++) {
+			ASSERT(bytes[b] == item.tag);
+		}
+		allocator.Deallocate(item.ptr, item.size);
+	}
+	live.clear();
+	allocator.ReleaseFreeBlocks();
+	for (std::size_t sz = 1; sz <= detail::BlocksAllocator::kMaxAllowedAlloc; sz++) {
+		void* p = allocator.Allocate(sz);
+		ASSERT(p != nullptr);
+		std::memset(p, 0x5A, sz);
+		allocator.Deallocate(p, sz);
+	}
+	allocator.ReleaseFreeBlocks();
+}
+
+template <typename NumberT>
+void TestPromotedBoundsForType(NumberT base_left, NumberT base_top,
+		NumberT big_w, NumberT big_h, NumberT small_w, NumberT small_h) {
+	std::vector<BoundingBox<NumberT>> objects;
+	objects.emplace_back(base_left, base_top, big_w, big_h);
+	objects.emplace_back(base_left, base_top, small_w, small_h);
+	objects.emplace_back(static_cast<NumberT>(base_left + small_w), base_top, small_w, small_h);
+	objects.emplace_back(base_left, static_cast<NumberT>(base_top + small_h), small_w, small_h);
+	LooseQuadtree<NumberT, BoundingBox<NumberT>, TrivialBBExtractor<NumberT>> lqt;
+	for (auto& obj : objects) {
+		ASSERT(lqt.Insert(&obj));
+	}
+	std::vector<BoundingBox<NumberT>> regions;
+	regions.emplace_back(base_left, base_top, big_w, big_h);
+	regions.emplace_back(base_left, base_top, small_w, small_h);
+	regions.emplace_back(static_cast<NumberT>(base_left + 1), static_cast<NumberT>(base_top + 1),
+		static_cast<NumberT>(big_w - 1), static_cast<NumberT>(big_h - 1));
+	for (const auto& reg : regions) {
+		for (int mode = 0; mode < 3; mode++) {
+			std::vector<bool> seen(objects.size(), false);
+			auto q = (mode == 0) ? lqt.QueryIntersectsRegion(reg)
+			       : (mode == 1) ? lqt.QueryInsideRegion(reg)
+			                     : lqt.QueryContainsRegion(reg);
+			while (!q.EndOfQuery()) {
+				std::size_t idx = static_cast<std::size_t>(q.GetCurrent() - &objects[0]);
+				ASSERT(idx < objects.size() && !seen[idx]);
+				seen[idx] = true;
+				q.Next();
+			}
+			for (std::size_t i = 0; i < objects.size(); i++) {
+				bool expected = (mode == 0) ? reg.Intersects(objects[i])
+				              : (mode == 1) ? reg.Contains(objects[i])
+				                            : objects[i].Contains(reg);
+				ASSERT(seen[i] == expected);
+			}
+		}
+	}
+}
+
+void TestQueryEdgesAndConcurrency() {
+	// Narrow integer promotion boundaries where left + width exceeds narrow type max
+	TestPromotedBoundsForType<short>(20000, 20000, 14000, 14000, 2000, 2000);
+	TestPromotedBoundsForType<unsigned short>(50000, 50000, 20000, 20000, 3000, 3000);
+	TestPromotedBoundsForType<signed char>(80, 80, 60, 60, 10, 10);
+	TestPromotedBoundsForType<unsigned char>(200, 200, 80, 80, 15, 15);
+	TestPromotedBoundsForType<float>(1000000.0f, 1000000.0f, 16.0f, 16.0f, 2.0f, 2.0f);
+	TestPromotedBoundsForType<double>(-1e6, -1e6, 64.0, 64.0, 4.0, 4.0);
+	TestPromotedBoundsForType<long long>(-1000000LL, -1000000LL, 50000LL, 50000LL, 2000LL, 2000LL);
+
+	// Verify QueryContainsRegion exact extent boundary (max_bb == query_region_.width) in a child node
+	{
+		LooseQuadtree<int, BoundingBox<int>, TrivialBBExtractor<int>> eq_lqt;
+		BoundingBox<int> root_obj(0, 0, 64, 64);
+		ASSERT(eq_lqt.Insert(&root_obj));
+		BoundingBox<int> lbb = eq_lqt.GetLooseBoundingBox();
+		int half = lbb.width / 2;
+		BoundingBox<int> child_exact(lbb.left, lbb.top, half, half);
+		ASSERT(eq_lqt.Insert(&child_exact));
+		auto qeq = eq_lqt.QueryContainsRegion(child_exact);
+		bool found_exact = false;
+		while (!qeq.EndOfQuery()) {
+			if (qeq.GetCurrent() == &child_exact) {
+				found_exact = true;
+			}
+			qeq.Next();
+		}
+		ASSERT(found_exact);
+	}
+
+	// Multi-chunk node (>7 objects in one node), tombstones, concurrent queries, and depth rebalance
+	std::vector<BoundingBox<float>> objects;
+	const std::size_t count = 300;
+	objects.reserve(count);
+	LooseQuadtree<float, BoundingBox<float>, TrivialBBExtractor<float>> lqt;
+	for (std::size_t i = 0; i < count; i++) {
+		float offset = static_cast<float>(i % 20) * 0.01f;
+		objects.emplace_back(10.0f + offset, 10.0f + offset, 0.5f, 0.5f);
+		ASSERT(lqt.Insert(&objects[i]));
+	}
+	// Remove enough objects to create full-empty chunks and lower maximal_depth_
+	for (std::size_t i = 0; i < 270; i++) {
+		ASSERT(lqt.Remove(&objects[i]));
+	}
+	// Update remaining objects in place
+	for (std::size_t i = 270; i < count; i++) {
+		objects[i].left += 0.05f;
+		ASSERT(lqt.Update(&objects[i]));
+	}
+	// Run three concurrent queries interleaved across the same tree
+	BoundingBox<float> q_all(9.0f, 9.0f, 4.0f, 4.0f);
+	BoundingBox<float> q_small(10.1f, 10.1f, 0.1f, 0.1f);
+	auto q1 = lqt.QueryIntersectsRegion(q_all);
+	auto q2 = lqt.QueryInsideRegion(q_all);
+	auto q3 = lqt.QueryContainsRegion(q_small);
+	std::size_t c1 = 0, c2 = 0, c3 = 0;
+	while (!q1.EndOfQuery() || !q2.EndOfQuery() || !q3.EndOfQuery()) {
+		if (!q1.EndOfQuery()) {
+			ASSERT(q_all.Intersects(*q1.GetCurrent()));
+			c1++;
+			q1.Next();
+		}
+		if (!q2.EndOfQuery()) {
+			ASSERT(q_all.Contains(*q2.GetCurrent()));
+			c2++;
+			q2.Next();
+		}
+		if (!q3.EndOfQuery()) {
+			ASSERT(q3.GetCurrent()->Contains(q_small));
+			c3++;
+			q3.Next();
+		}
+	}
+	std::size_t exp1 = 0, exp2 = 0, exp3 = 0;
+	for (std::size_t i = 270; i < count; i++) {
+		if (q_all.Intersects(objects[i])) exp1++;
+		if (q_all.Contains(objects[i])) exp2++;
+		if (objects[i].Contains(q_small)) exp3++;
+	}
+	ASSERT(c1 == exp1);
+	ASSERT(c2 == exp2);
+	ASSERT(c3 == exp3);
+	// Now single-query ForceCleanup cleans empty chunks and rebalances depth > maximal_depth_
+	lqt.ForceCleanup();
+	ASSERT(lqt.GetSize() == 30);
+	auto q4 = lqt.QueryIntersectsRegion(q_all);
+	std::size_t c4 = 0;
+	while (!q4.EndOfQuery()) {
+		c4++;
+		q4.Next();
+	}
+	ASSERT(c4 == exp1);
 }
 
 
@@ -713,6 +914,8 @@ void RunTests(const char* type_str) {
 int main(int, char*[]) {
 	puts("***** Testing is about to start *****");
 	printf("***** This system is %lu-bit\n", sizeof(void*) * 8);
+	TestBlocksAllocator();
+	TestQueryEdgesAndConcurrency();
 	RunTests<float>("float");
 	RunTests<double>("double");
 	RunTests<long double>("long double");
